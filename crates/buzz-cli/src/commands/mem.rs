@@ -932,6 +932,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn patch_body_tab_boundary_uses_serialized_size() {
+        let value = format!("\t{}", "x".repeat(65_380));
+        assert_eq!(value.len(), 65_381);
+        let err = patch_body("mem/a", value).unwrap_err().to_string();
+        assert!(
+            err.contains("serialized memory body is 65409 bytes"),
+            "got: {err}"
+        );
+        assert!(
+            err.contains("effective NIP-44 encryption ceiling is 65408 bytes"),
+            "got: {err}"
+        );
+    }
+
     // Strict-context behavior: diffy::apply must refuse a hunk whose context
     // lines don't match the current value. This pins the property `mem patch`
     // depends on; if a future diffy upgrade loosens it, this test catches it.
