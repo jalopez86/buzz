@@ -28,6 +28,31 @@ use nostr::PublicKey;
 use crate::client::BuzzClient;
 use crate::error::CliError;
 
+// The nostr NIP-44 implementation rejects plaintext above this effective
+// ceiling before the protocol's nominal 65,535-byte cap. Validate the exact
+// serialized body before dry-run returns a predicted hash so preflight and
+// apply cannot disagree.
+const NIP44_EFFECTIVE_PLAINTEXT_MAX: usize = 65_408;
+
+fn patch_body(slug: &str, value: String) -> Result<Body, CliError> {
+    let body = if slug == engram::CORE_SLUG {
+        Body::Core { profile: value }
+    } else {
+        Body::Memory {
+            slug: slug.to_string(),
+            value: Some(value),
+        }
+    };
+    let body_len = body.to_json_bytes().len();
+    if body_len > NIP44_EFFECTIVE_PLAINTEXT_MAX {
+        return Err(CliError::Other(format!(
+            "serialized memory body is {body_len} bytes; effective NIP-44 encryption ceiling is \
+             {NIP44_EFFECTIVE_PLAINTEXT_MAX} bytes"
+        )));
+    }
+    Ok(body)
+}
+
 /// Resolve the agent's owner pubkey: explicit `--owner` flag wins, otherwise
 /// fall back to the NIP-OA `auth_tag` (which carries owner pubkey in slot 1).
 fn resolve_owner(client: &BuzzClient, owner_flag: Option<&str>) -> Result<PublicKey, CliError> {
@@ -664,6 +689,11 @@ pub async fn cmd_patch(
         ));
     }
 
+    // Validate the quantity that encryption actually receives before a dry
+    // run prints a success hash. Raw value length is insufficient because
+    // the body adds JSON keys and escaping.
+    let body = patch_body(&slug, new_value.clone())?;
+
     // Echo the *input* patch verbatim (not a regenerated form) plus the
     // resulting sha256, so the operator can review exactly what was applied
     // and chain follow-up edits with the new hash.
@@ -675,16 +705,6 @@ pub async fn cmd_patch(
         return Ok(());
     }
 
-    let body = if slug == engram::CORE_SLUG {
-        Body::Core {
-            profile: new_value.clone(),
-        }
-    } else {
-        Body::Memory {
-            slug: slug.clone(),
-            value: Some(new_value.clone()),
-        }
-    };
     let prior_created_at = Some(head.created_at.as_secs());
     let created_at = engram::monotonic_created_at(now_secs(), prior_created_at);
 
@@ -867,6 +887,48 @@ mod tests {
         assert_eq!(
             sha256_hex("abc\n"),
             "edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb"
+        );
+    }
+
+    #[test]
+    fn patch_body_measures_serialized_json_and_effective_ceiling() {
+        let slug = "mem/a";
+        let overhead = Body::Memory {
+            slug: slug.into(),
+            value: Some(String::new()),
+        }
+        .to_json_bytes()
+        .len();
+        let accepted = "x".repeat(NIP44_EFFECTIVE_PLAINTEXT_MAX - overhead);
+        assert_eq!(
+            patch_body(slug, accepted).unwrap().to_json_bytes().len(),
+            NIP44_EFFECTIVE_PLAINTEXT_MAX
+        );
+
+        let rejected = "x".repeat(NIP44_EFFECTIVE_PLAINTEXT_MAX - overhead + 1);
+        let err = patch_body(slug, rejected).unwrap_err().to_string();
+        assert!(
+            err.contains("serialized memory body is 65409 bytes"),
+            "got: {err}"
+        );
+        assert!(
+            err.contains("effective NIP-44 encryption ceiling is 65408 bytes"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn patch_body_counts_json_escaping_not_unicode_codepoints() {
+        let slug = "mem/size-test";
+        let value = "plain\nquote\"slash\\non-ascii-🦀";
+        let raw = value.len();
+        let newlines = value.matches('\n').count();
+        let quotes = value.matches('"').count();
+        let backslashes = value.matches('\\').count();
+        let body = patch_body(slug, value.into()).unwrap();
+        assert_eq!(
+            body.to_json_bytes().len(),
+            raw + newlines + quotes + backslashes + slug.len() + 22
         );
     }
 
